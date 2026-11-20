@@ -18,4 +18,4 @@ The graph should retain provenance for inputs and decisions, avoid treating mode
 
 ## Current implementation
 
-The current backend contains only `GET /health`. It has no database, authentication, agent graph, or external service connections. The frontend is a static product-stage placeholder.
+The current backend exposes only `GET /health`; it has no live database connection, authentication, agent graph, or external service connections. Go 2 adds a Supabase-compatible schema and optional environment configuration only. The schema uses organization-scoped records and RLS; see `database-design.md` and `data-dictionary.md`. The frontend remains a static product-stage placeholder.

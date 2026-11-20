@@ -1,0 +1,161 @@
+from pathlib import Path
+import re
+
+from app.core.database import load_database_settings
+
+
+MIGRATIONS = Path(__file__).parents[1] / "migrations"
+NUMBERED_MIGRATIONS = (
+    "001_core.sql",
+    "002_investigation_and_operations.sql",
+    "003_row_level_security.sql",
+)
+
+
+def numbered_migration_files() -> list[Path]:
+    return [MIGRATIONS / name for name in NUMBERED_MIGRATIONS]
+
+
+def test_migrations_are_sequential_and_required_tables_are_present() -> None:
+    migration_files = numbered_migration_files()
+    assert all(path.is_file() for path in migration_files)
+    sql = "\n".join(path.read_text(encoding="utf-8") for path in migration_files)
+    tables = set(re.findall(r"CREATE TABLE\s+(\w+)", sql, flags=re.IGNORECASE))
+    assert {
+        "organizations", "organization_members", "customers", "invoices", "invoice_items",
+        "bank_accounts", "payments", "payment_allocations", "documents", "extracted_fields",
+        "cases", "customer_claims", "hypotheses", "evidence", "messages", "approvals",
+        "customer_patterns", "customer_pattern_cases", "ledger_entries", "jobs", "audit_logs",
+    } <= tables
+
+    referenced_tables = set(re.findall(r"REFERENCES\s+((?:\w+\.)?\w+)\s*\(", sql, flags=re.IGNORECASE))
+    assert referenced_tables <= tables | {"auth.users"}
+    index_tables = set(re.findall(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+\w+\s+ON\s+(\w+)", sql, flags=re.IGNORECASE))
+    assert index_tables <= tables
+    for table, definition in re.findall(r"CREATE TABLE\s+(\w+)\s*\((.*?)\n\);", sql, flags=re.IGNORECASE | re.DOTALL):
+        if table != "organizations":
+            assert re.search(r"\borganization_id\s+uuid\s+NOT NULL\b", definition, flags=re.IGNORECASE), table
+
+
+def test_money_uses_integer_paise_and_rls_covers_business_tables() -> None:
+    sql = "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
+    assert re.search(r"\b(float|real|double\s+precision)\b", sql, flags=re.IGNORECASE) is None
+    assert "amount_paise bigint" in sql
+    assert "enforce_payment_allocation_capacity" in sql
+    assert "payment_allocations_one_active_pair_idx" in sql
+    assert "WHERE status IN ('proposed', 'confirmed')" in sql
+    assert "reversed and rejected allocation history is immutable" in sql
+    assert "allocation tenant and parent references are immutable" in sql
+    assert "confirmed allocation details are immutable" in sql
+    assert "PERFORM 1 FROM public.payments WHERE id = NEW.payment_id" in sql
+    assert "PERFORM 1 FROM public.invoices WHERE id = NEW.invoice_id" in sql
+    assert "cannot allocate a reversed payment" in sql
+    assert "reverse active allocations before reversing the payment" in sql
+    assert "reverse active allocations before voiding the invoice" in sql
+    assert "CREATE POLICY payment_allocations_member_read" in sql
+    assert "CREATE POLICY audit_logs_member_read" in sql
+    assert "active allocations exceed payment amount" in sql
+    assert "active allocations exceed invoice amount" in sql
+    assert "remittance advice alone cannot establish deduction validity" in sql
+    assert "evidence_type <> 'customer_assertion' OR verification_status <> 'verified'" in sql
+    assert "CREATE FUNCTION public.set_updated_at()" in sql
+    base_tables = set(re.findall(r"CREATE TABLE\s+(\w+)", sql, flags=re.IGNORECASE))
+    secured_tables = set(re.findall(r"ALTER TABLE\s+(\w+)\s+ENABLE ROW LEVEL SECURITY", sql, flags=re.IGNORECASE))
+    policy_tables = set(re.findall(r"CREATE\s+POLICY\s+\w+\s+ON\s+(\w+)", sql, flags=re.IGNORECASE))
+    assert base_tables == secured_tables == policy_tables
+    assert re.search(r"CREATE\s+VIEW\s+invoice_payment_position\s+WITH\s*\(\s*security_invoker\s*=\s*true\s*\)", sql, flags=re.IGNORECASE)
+
+
+def test_updated_at_triggers_match_mutable_table_columns_once() -> None:
+    sql = "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
+    table_blocks = re.findall(r"CREATE TABLE\s+(\w+)\s*\((.*?)\n\);", sql, flags=re.IGNORECASE | re.DOTALL)
+    tables_with_updated_at = {
+        table for table, definition in table_blocks
+        if re.search(r"\bupdated_at\s+timestamptz\b", definition, flags=re.IGNORECASE)
+    }
+    updated_at_loop = re.search(r"FOREACH\s+table_name\s+IN\s+ARRAY\s+ARRAY\[(.*?)\]\s+LOOP", sql, flags=re.IGNORECASE | re.DOTALL)
+    assert updated_at_loop is not None
+    trigger_tables = set(re.findall(r"'([a-z_]+)'", updated_at_loop.group(1)))
+    assert trigger_tables == tables_with_updated_at
+    assert "CREATE TRIGGER set_updated_at BEFORE UPDATE" in sql
+
+
+def test_authenticated_access_is_read_only_and_tenant_scoped() -> None:
+    sql = "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
+    rls = (MIGRATIONS / "003_row_level_security.sql").read_text(encoding="utf-8")
+    policy_commands = re.findall(
+        r"CREATE\s+POLICY\s+\w+\s+ON\s+\w+\s+FOR\s+(\w+)\s+TO\s+authenticated",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    assert policy_commands
+    assert set(command.upper() for command in policy_commands) == {"SELECT"}
+    assert re.search(r"FOR\s+ALL\s+TO\s+authenticated", sql, flags=re.IGNORECASE) is None
+    assert "REVOKE ALL PRIVILEGES ON TABLE" in sql
+    assert re.search(r"GRANT\s+(?:INSERT|UPDATE|DELETE|TRUNCATE|ALL(?:\s+PRIVILEGES)?)\b[^;]*\bTO\s+authenticated", sql, flags=re.IGNORECASE | re.DOTALL) is None
+    assert "public.is_organization_member(organization_id)" in sql
+    assert "USING (user_id = (SELECT auth.uid()))" in sql
+    policy_blocks = re.findall(r"CREATE\s+POLICY\b.*?;", rls, flags=re.IGNORECASE | re.DOTALL)
+    assert policy_blocks
+    for policy in policy_blocks:
+        assert re.search(r"FOR\s+SELECT\s+TO\s+authenticated", policy, flags=re.IGNORECASE)
+        if "organization_members_read" in policy:
+            assert "auth.uid()" in policy
+        else:
+            assert "public.is_organization_member" in policy
+
+
+def test_sensitive_writes_and_messages_are_backend_only() -> None:
+    sql = "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
+    assert "GRANT SELECT, INSERT, UPDATE ON TABLE" in sql and "TO service_role" in sql
+    assert "FROM service_role;\nGRANT SELECT, INSERT, UPDATE ON TABLE" in sql
+    assert re.search(r"GRANT\s+[^;]*\bDELETE\b[^;]*\bTO\s+service_role", sql, flags=re.IGNORECASE | re.DOTALL) is None
+    assert "REVOKE ALL PRIVILEGES ON TABLE audit_logs FROM service_role" in sql
+    assert "GRANT SELECT, INSERT ON audit_logs TO service_role" in sql
+    assert "REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM anon, authenticated, service_role" in sql
+    assert "CREATE TRIGGER audit_logs_immutable" in sql
+    assert "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY" in sql
+    assert "GRANT USAGE ON SEQUENCE audit_logs_id_seq TO service_role" in sql
+    assert "CREATE POLICY messages_member_read ON messages FOR SELECT TO authenticated" in sql
+    assert "Messages can be marked sent only by this controlled backend path." in sql
+
+
+def test_security_definer_and_storage_design_are_restricted() -> None:
+    migration = (MIGRATIONS / "003_row_level_security.sql").read_text(encoding="utf-8")
+    design = (MIGRATIONS.parents[1] / "docs" / "database-design.md").read_text(encoding="utf-8")
+    assert "SECURITY DEFINER" in migration
+    assert "SET search_path = pg_catalog, pg_temp" in migration
+    assert "ALTER FUNCTION public.is_organization_member(uuid) OWNER TO postgres" in migration
+    assert "REVOKE ALL ON FUNCTION public.is_organization_member(uuid) FROM PUBLIC" in migration
+    assert "GRANT EXECUTE ON FUNCTION public.is_organization_member(uuid) TO authenticated" in migration
+    assert "private_documents_member_read" in design
+    assert "bucket_id = 'private-documents'" in design
+    assert "`public` flag to `false`" in design
+    assert r"NEW\.updated_at" not in "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
+
+
+def test_recovery_script_is_transactional_guarded_and_idempotent() -> None:
+    recovery = (MIGRATIONS / "003_recovery.sql").read_text(encoding="utf-8")
+    assert recovery.startswith("-- MANUAL RECOVERY ONLY.")
+    assert "BEGIN;" in recovery and "COMMIT;" in recovery
+    assert "CREATE OR REPLACE FUNCTION public.is_organization_member" in recovery
+    assert "incompatible signature" in recovery
+    assert "DROP POLICY IF EXISTS" in recovery
+    assert "CREATE TRIGGER set_updated_at" in recovery
+    assert "IF FOUND THEN" in recovery
+    assert "unexpected_policies" in recovery
+    assert "DROP CASCADE" not in recovery.upper()
+    assert "DELETE FROM" not in recovery.upper()
+    assert "Verification queries:" in recovery
+    assert "REVOKE ALL PRIVILEGES ON TABLE" in recovery
+
+
+def test_database_configuration_is_optional(monkeypatch) -> None:
+    for key in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    settings = load_database_settings()
+
+    assert settings.database_url is None
+    assert settings.supabase_url is None
+    assert settings.supabase_anon_key is None
+    assert settings.supabase_service_role_key is None
