@@ -6,7 +6,7 @@ import os
 
 @dataclass(frozen=True)
 class DatabaseSettings:
-    """Future Supabase/PostgreSQL settings, all optional for local API startup."""
+    """Supabase/PostgreSQL settings, optional until a financial route is used."""
 
     database_url: str | None
     supabase_url: str | None
@@ -15,7 +15,7 @@ class DatabaseSettings:
 
 
 def load_database_settings() -> DatabaseSettings:
-    """Read configuration from environment without validating or connecting."""
+    """Read configuration from environment without connecting."""
     return DatabaseSettings(
         database_url=os.getenv("DATABASE_URL"),
         supabase_url=os.getenv("SUPABASE_URL"),

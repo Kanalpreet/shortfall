@@ -66,22 +66,9 @@ Migration `003_row_level_security.sql` enables RLS on every base table. Authenti
 
 Authenticated clients have read-only table grants and only tenant-scoped SELECT policies. Role-specific write permissions are intentionally not exposed to clients yet. The trusted backend must authorize each user and organization and enforce role checks and business approval rules before writing: `service_role` bypasses RLS by design. Messages are also read-only to clients, so only the trusted service role can set `status = 'sent'`. Triggers protect allocation capacity and status transitions, remittance validity, audit immutability, and update timestamps. A reversal is terminal and confirmed details cannot be edited; a later match uses a new allocation row. A payment cannot be marked reversed or an invoice voided while it has active allocations; reverse those allocations first. A partial unique index allows one proposed/confirmed row per payment/invoice pair while retaining reversed/rejected history. Backend reversal transactions should lock the payment row first and invoice row second before updating allocation status, matching the allocation trigger's lock order. On a detected deadlock/serialization failure, retry the whole transaction; constraints keep totals safe if a transaction loses that race. Allocation rows cannot be deleted by the service role.
 
-Uploaded files must use a **private** Supabase Storage bucket. Database RLS does not secure Storage objects. Set the bucket `public` flag to `false`; do not create anonymous or `TO public` policies. Use object names shaped as `<organization-uuid>/<document-uuid>/<filename>`. Because authenticated table access is read-only, keep Storage object writes on the trusted backend as well; do not add client insert/update/delete policies. Add this organization-scoped read policy for authenticated members:
+Uploaded files use the existing **private** Supabase Storage bucket `private-documents`; database RLS alone does not secure Storage objects. Create the bucket with its `public` flag set to `false` before applying migration `004_storage_policies.sql`. Objects must use the key format `<organization-uuid>/<document-uuid>/<filename>`. Migration 004 validates that the bucket exists and is private and that authenticated already has SELECT privilege on `storage.objects`; it does not alter table-wide Storage grants. It installs `private_documents_member_read` and the restrictive `private_documents_member_read_guard` so other permissive SELECT policies cannot expose this bucket across organizations. Three additional restrictive policies block authenticated INSERT, UPDATE and DELETE operations only for `private-documents`, even when another permissive policy would allow the operation. They do not change policy decisions for other buckets. The migration does not overwrite unrelated policies and fails on policy-name collisions. Uploads and deletions must use trusted FastAPI backend execution with the service-role key; never expose that key to browser code.
 
-```sql
-CREATE POLICY private_documents_member_read ON storage.objects
-FOR SELECT TO authenticated
-USING (
-    bucket_id = 'private-documents'
-    AND CASE
-        WHEN (storage.foldername(name))[1] ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        THEN public.is_organization_member(((storage.foldername(name))[1])::uuid)
-        ELSE false
-    END
-);
-```
-
-Database and Storage policies must both be tested with users from different organizations. Keep service credentials server-side. Store only bucket/key references in `documents`, never public URLs as durable source references.
+Database and Storage policies must both be tested with users from different organizations, including malformed paths and unauthenticated requests. Store only bucket/key references in `documents`, never public URLs as durable source references.
 
 ## Migration ordering and applying later
 
@@ -96,9 +83,10 @@ Manual Supabase setup when the project is ready:
 1. Create a Supabase project and ensure its database is PostgreSQL 15 or newer. Keep the database password and service-role key in a server-side secret manager.
 2. In the Supabase Dashboard, open **SQL Editor** and run the complete contents of `001_core.sql`; wait for a successful transaction.
 3. Run `002_investigation_and_operations.sql`, then `003_row_level_security.sql`, each as a separate script and confirm success before continuing.
-4. In **Storage**, create a private bucket named `private-documents` with public access disabled. Apply the organization-scoped member read policy above before enabling document reads. Keep uploads, updates, and deletes on the trusted backend; no authenticated client write policies are included in this foundation.
-5. Verify all expected tables, RLS flags, policies, indexes, and functions in the Dashboard. Test with two authenticated users in different organizations before exposing data access.
-6. Record these migrations as applied in the deployment's migration log/repository. Do not rerun the scripts against a database where some objects already exist; these are ordered initial migrations and intentionally fail on duplicate application.
+4. In **Storage**, create the private bucket `private-documents` with public access disabled.
+5. Run `004_storage_policies.sql` after migration 003 and bucket creation. Confirm it succeeds before enabling document reads. It is a one-time migration and intentionally fails on policy-name collisions rather than overwriting existing policies.
+6. Verify all expected tables, RLS flags, database and Storage policies, indexes, and functions in the Dashboard. Test with two authenticated users in different organizations before exposing data access.
+7. Record these migrations as applied in the deployment's migration log/repository. Do not rerun scripts against a database where some objects already exist; numbered migrations are ordered and intentionally fail on duplicate application.
 
 Do not put the service-role key or direct connection string in frontend configuration. No live project, database URL, or API credential is required for this repository's health endpoint or tests.
 

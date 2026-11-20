@@ -9,11 +9,17 @@ NUMBERED_MIGRATIONS = (
     "001_core.sql",
     "002_investigation_and_operations.sql",
     "003_row_level_security.sql",
+    "004_storage_policies.sql",
 )
+CORE_TABLE_MIGRATIONS = NUMBERED_MIGRATIONS[:3]
 
 
 def numbered_migration_files() -> list[Path]:
     return [MIGRATIONS / name for name in NUMBERED_MIGRATIONS]
+
+
+def core_table_migration_files() -> list[Path]:
+    return [MIGRATIONS / name for name in CORE_TABLE_MIGRATIONS]
 
 
 def test_migrations_are_sequential_and_required_tables_are_present() -> None:
@@ -59,9 +65,10 @@ def test_money_uses_integer_paise_and_rls_covers_business_tables() -> None:
     assert "remittance advice alone cannot establish deduction validity" in sql
     assert "evidence_type <> 'customer_assertion' OR verification_status <> 'verified'" in sql
     assert "CREATE FUNCTION public.set_updated_at()" in sql
-    base_tables = set(re.findall(r"CREATE TABLE\s+(\w+)", sql, flags=re.IGNORECASE))
-    secured_tables = set(re.findall(r"ALTER TABLE\s+(\w+)\s+ENABLE ROW LEVEL SECURITY", sql, flags=re.IGNORECASE))
-    policy_tables = set(re.findall(r"CREATE\s+POLICY\s+\w+\s+ON\s+(\w+)", sql, flags=re.IGNORECASE))
+    table_sql = "\n".join(path.read_text(encoding="utf-8") for path in core_table_migration_files())
+    base_tables = set(re.findall(r"CREATE TABLE\s+(\w+)", table_sql, flags=re.IGNORECASE))
+    secured_tables = set(re.findall(r"ALTER TABLE\s+(\w+)\s+ENABLE ROW LEVEL SECURITY", table_sql, flags=re.IGNORECASE))
+    policy_tables = set(re.findall(r"CREATE\s+POLICY\s+\w+\s+ON\s+(\w+)", table_sql, flags=re.IGNORECASE))
     assert base_tables == secured_tables == policy_tables
     assert re.search(r"CREATE\s+VIEW\s+invoice_payment_position\s+WITH\s*\(\s*security_invoker\s*=\s*true\s*\)", sql, flags=re.IGNORECASE)
 
@@ -129,8 +136,9 @@ def test_security_definer_and_storage_design_are_restricted() -> None:
     assert "REVOKE ALL ON FUNCTION public.is_organization_member(uuid) FROM PUBLIC" in migration
     assert "GRANT EXECUTE ON FUNCTION public.is_organization_member(uuid) TO authenticated" in migration
     assert "private_documents_member_read" in design
-    assert "bucket_id = 'private-documents'" in design
-    assert "`public` flag to `false`" in design
+    storage_migration = (MIGRATIONS / "004_storage_policies.sql").read_text(encoding="utf-8")
+    assert "bucket_id = 'private-documents'" in storage_migration
+    assert "`public` flag set to `false`" in design
     assert r"NEW\.updated_at" not in "\n".join(path.read_text(encoding="utf-8") for path in numbered_migration_files())
 
 
@@ -203,6 +211,51 @@ def test_recovery_updated_at_preflight_avoids_table_name_ambiguity() -> None:
     assert "columns.column_name = 'updated_at'" in check
     assert "information_schema.columns.table_name = table_name" not in recovery
     assert re.search(r"(?m)^\s*table_name\s+text;", recovery) is None
+
+
+def test_storage_migration_uses_private_organization_scoped_read_policies() -> None:
+    storage = (MIGRATIONS / "004_storage_policies.sql").read_text(encoding="utf-8")
+    assert "BEGIN;" in storage and "COMMIT;" in storage
+    assert "bucket.id = 'private-documents'" in storage
+    assert "bucket.public" in storage
+    assert "has_table_privilege('authenticated', 'storage.objects', 'SELECT')" in storage
+    assert "CREATE POLICY private_documents_member_read ON storage.objects" in storage
+    assert "CREATE POLICY private_documents_member_read_guard ON storage.objects" in storage
+    assert "AS RESTRICTIVE FOR SELECT TO authenticated" in storage
+    assert "bucket_id = 'private-documents'" in storage
+    assert "bucket_id <> 'private-documents'" in storage
+    assert "public.is_organization_member(((storage.foldername(name))[1])::uuid)" in storage
+    assert re.search(r"storage\.foldername\(name\)\)\[1\].*\^\[0-9a-f\]\{8\}", storage, flags=re.IGNORECASE)
+    policies = re.findall(
+        r"CREATE\s+POLICY\s+(\w+)\s+ON\s+storage\.objects\s+(.*?);",
+        storage,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    policies_by_name = {name: definition for name, definition in policies}
+    assert set(policies_by_name) == {
+        "private_documents_member_read",
+        "private_documents_member_read_guard",
+        "private_documents_no_authenticated_insert",
+        "private_documents_no_authenticated_update",
+        "private_documents_no_authenticated_delete",
+    }
+    assert "FOR SELECT TO authenticated" in policies_by_name["private_documents_member_read"]
+    assert "AS RESTRICTIVE FOR SELECT TO authenticated" in policies_by_name["private_documents_member_read_guard"]
+    for policy_name in (
+        "private_documents_no_authenticated_insert",
+        "private_documents_no_authenticated_update",
+        "private_documents_no_authenticated_delete",
+    ):
+        assert "AS RESTRICTIVE" in policies_by_name[policy_name]
+        assert "TO authenticated" in policies_by_name[policy_name]
+        assert "'private-documents'" in policies_by_name[policy_name]
+    assert "FOR INSERT TO authenticated\nWITH CHECK (bucket_id <> 'private-documents')" in storage
+    assert "FOR UPDATE TO authenticated\nUSING (bucket_id <> 'private-documents')\nWITH CHECK (bucket_id <> 'private-documents')" in storage
+    assert "FOR DELETE TO authenticated\nUSING (bucket_id <> 'private-documents')" in storage
+    assert re.search(r"\bREVOKE\b[^;]*\bON\s+(?:TABLE\s+)?storage\.objects", storage, flags=re.IGNORECASE | re.DOTALL) is None
+    assert re.search(r"\bGRANT\b[^;]*\bON\s+(?:TABLE\s+)?storage\.objects", storage, flags=re.IGNORECASE | re.DOTALL) is None
+    assert "block authenticated INSERT, UPDATE and DELETE operations only for `private-documents`" in (MIGRATIONS.parents[1] / "docs" / "database-design.md").read_text(encoding="utf-8")
+    assert "UPDATE storage.buckets" not in storage
 
 
 def test_database_configuration_is_optional(monkeypatch) -> None:
