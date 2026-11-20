@@ -1,6 +1,7 @@
 """Small pure calculations shared by the financial API and tests."""
 
 from collections.abc import Iterable
+import re
 
 
 def sum_confirmed_allocations(amounts_paise: Iterable[int]) -> int:
@@ -34,6 +35,13 @@ def validate_allocation_amount(amount_paise: int, payment_remaining_paise: int, 
         raise ValueError("Allocation exceeds the payment's remaining amount.")
     if amount_paise > invoice_remaining_paise:
         raise ValueError("Allocation exceeds the invoice's outstanding amount.")
+
+
+def validate_currency_pair(payment_currency: str, invoice_currency: str) -> None:
+    if not re.fullmatch(r"[A-Z]{3}", payment_currency) or not re.fullmatch(r"[A-Z]{3}", invoice_currency):
+        raise ValueError("Currencies must be three-letter uppercase codes.")
+    if payment_currency != invoice_currency:
+        raise ValueError("Payment and invoice currencies must match.")
 
 
 def next_allocation_status(current: str, action: str) -> str:

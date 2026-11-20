@@ -12,6 +12,7 @@ from app.services.financial_math import (
     next_allocation_status,
     sum_confirmed_allocations,
     validate_allocation_amount,
+    validate_currency_pair,
 )
 from app.services.matching import InvoiceContext, PaymentContext, score_candidates
 
@@ -70,6 +71,10 @@ def test_integer_paise_calculations_support_multiple_partial_allocations() -> No
     assert calculate_invoice_total([50_001, 99_999]) == 150_000
     assert sum_confirmed_allocations([25_000, 35_000, 40_000]) == 100_000
     assert invoice_outstanding(150_000, [25_000, 35_000]) == 90_000
+    # One payment may be split across invoices; multiple payment amounts may
+    # contribute to the same invoice's recovered total.
+    assert sum_confirmed_allocations([60_000, 40_000]) == 100_000
+    assert sum_confirmed_allocations([30_000, 20_000]) == 50_000
     validate_allocation_amount(25_000, 100_000, 125_000)
     with pytest.raises(ValueError, match="payment's remaining amount"):
         validate_allocation_amount(100_001, 100_000, 150_000)
@@ -86,6 +91,14 @@ def test_allocation_transition_rules_cover_rejection_and_reversal() -> None:
     assert next_allocation_status("confirmed", "reverse") == "reversed"
     with pytest.raises(ValueError, match="Cannot confirm"):
         next_allocation_status("rejected", "confirm")
+
+
+def test_currency_validation_rejects_mismatch_and_invalid_codes() -> None:
+    validate_currency_pair("INR", "INR")
+    with pytest.raises(ValueError, match="must match"):
+        validate_currency_pair("INR", "USD")
+    with pytest.raises(ValueError, match="three-letter"):
+        validate_currency_pair("inr", "INR")
 
 
 def test_match_candidates_are_explainable_and_never_use_names_alone() -> None:
@@ -165,5 +178,17 @@ def test_repository_checks_membership_and_uses_payment_then_invoice_lock_order()
     assert create_body.index("FROM public.payments") < create_body.index("FROM public.invoices")
     assert "FOR UPDATE" in create_body
     transition_body = source.split("def transition_allocation(", 1)[1].split("def _refresh_statuses", 1)[0]
-    assert transition_body.index("FROM public.payments") < transition_body.index("FROM public.invoices") < transition_body.index("FROM public.payment_allocations")
+    lock_sequence = transition_body.split("# Match the database trigger's stable lock order", 1)[1]
+    assert lock_sequence.index("FROM public.payments") < lock_sequence.index("FROM public.invoices") < lock_sequence.index("FROM public.payment_allocations")
     assert transition_body.count("FOR UPDATE") >= 3
+
+
+def test_import_idempotency_uses_existing_payment_reference_constraint_and_audits_source() -> None:
+    repository_source = Path(__file__).parents[1] / "app" / "repositories" / "postgres.py"
+    source = repository_source.read_text(encoding="utf-8")
+    assert "ON CONFLICT (organization_id, transaction_reference)" in source
+    assert "WHERE transaction_reference IS NOT NULL DO NOTHING" in source
+    assert '"original_row": transaction.raw_fields' in source
+    assert '"file_sha256": file_sha256' in source
+    migration = (Path(__file__).parents[1] / "migrations" / "001_core.sql").read_text(encoding="utf-8")
+    assert "CREATE UNIQUE INDEX payments_org_transaction_ref_idx" in migration

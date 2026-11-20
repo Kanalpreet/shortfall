@@ -4,9 +4,10 @@ from hashlib import sha256
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 import psycopg
+from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.database import load_database_settings
@@ -56,14 +57,21 @@ async def import_bank_csv(
     if len(content) > MAX_CSV_BYTES:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="CSV file exceeds the 5 MiB limit.")
     file_hash = sha256(content).hexdigest()
-    parsed = parse_bank_csv(content)
+    account_currency = await run_in_threadpool(
+        repository.get_bank_account_currency,
+        organization_id=organization_id,
+        bank_account_id=bank_account_id,
+        user_id=user.id,
+    )
+    parsed = parse_bank_csv(content, default_currency=account_currency)
     if parsed.issues:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             content={"detail": [issue.model_dump(mode="json") for issue in parsed.issues]},
         )  # type: ignore[return-value]
     try:
-        result = repository.import_bank_transactions(
+        result = await run_in_threadpool(
+            repository.import_bank_transactions,
             organization_id=organization_id,
             bank_account_id=bank_account_id,
             user_id=user.id,

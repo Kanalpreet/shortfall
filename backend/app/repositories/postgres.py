@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 from app.schemas.financial import ValidationIssue
 from app.services.bank_csv import BankTransaction, DuplicateRow
-from app.services.financial_math import next_allocation_status, validate_allocation_amount
+from app.services.financial_math import next_allocation_status, validate_allocation_amount, validate_currency_pair
 from app.services.matching import InvoiceContext, PaymentContext
 
 
@@ -88,6 +88,19 @@ class PostgresRepository:
             (organization_id, customer_reference),
         ).fetchone()
         return row["id"] if row else None
+
+    def get_bank_account_currency(self, *, organization_id: UUID, bank_account_id: UUID, user_id: UUID) -> str:
+        with self._connection() as connection:
+            self._assert_member(connection, organization_id, user_id)
+            row = connection.execute(
+                "SELECT currency, status FROM public.bank_accounts WHERE organization_id = %s AND id = %s",
+                (organization_id, bank_account_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound("Bank account was not found in this organization.")
+            if row["status"] != "active":
+                raise Conflict("Transactions cannot be imported to an inactive bank account.")
+            return row["currency"].strip()
 
     def import_bank_transactions(
         self,
@@ -312,8 +325,10 @@ class PostgresRepository:
             ).fetchone()
             if invoice is None:
                 raise NotFound("Invoice was not found in this organization.")
-            if payment["currency"].strip() != invoice["currency"].strip():
-                raise Conflict("Payment and invoice currencies must match.")
+            try:
+                validate_currency_pair(payment["currency"].strip(), invoice["currency"].strip())
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
             if payment["status"] == "reversed" or invoice["status"] == "void":
                 raise Conflict("Reversed payments and void invoices cannot be allocated.")
             payment_used = connection.execute(

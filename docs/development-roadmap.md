@@ -2,8 +2,8 @@
 
 1. **Project foundation (Go 1 complete)** — create the React/Vite/TypeScript and FastAPI shells, basic health check, setup guidance, and architecture notes.
 2. **Database foundation (Go 2)** — define the tenant-aware PostgreSQL schema, migration set, RLS, and optional configuration without connecting the API.
-3. **Domain contracts** — define application schemas and repository boundaries against the persistence model; add focused tests for deterministic money and currency handling.
-4. **Case intake** — build validated upload and intake flows with provenance, file constraints, and review states.
+3. **Deterministic financial engine (Go 3 complete)** — parse bank CSVs, produce explainable match candidates, and manage explicit payment allocations and balances with integer paise.
+4. **Case intake** — build validated document upload and intake flows with provenance, file constraints, and review states.
 5. **Investigation workflow** — implement explainable cause analysis and the first LangGraph workflow, keeping calculations in deterministic services.
 6. **Resolution experience** — populate the Gap Atlas, Cause Lens, and Resolution Navigator with real, source-backed case data and human review controls.
 7. **Communication preparation** — draft supported messages and establish review and approval policy before any sending integration.

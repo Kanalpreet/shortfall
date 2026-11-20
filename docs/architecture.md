@@ -18,4 +18,4 @@ The graph should retain provenance for inputs and decisions, avoid treating mode
 
 ## Current implementation
 
-The current backend exposes only `GET /health`; it has no live database connection, authentication, agent graph, or external service connections. Go 2 adds a Supabase-compatible schema and optional environment configuration only. The schema uses organization-scoped records and RLS; see `database-design.md` and `data-dictionary.md`. The frontend remains a static product-stage placeholder.
+The backend exposes `GET /health` and the Go 3 financial API. The financial API validates Supabase access tokens, checks organization membership, and uses a backend-only PostgreSQL connection for CSV imports, transaction reads, matching suggestions and explicit payment allocation transitions. Deterministic calculations and CSV/matching logic are separate from routes and persistence. No live Supabase integration test has been run. The schema remains the Go 2 organization-scoped schema with RLS; see `database-design.md`, `data-dictionary.md` and `financial-engine.md`. The frontend remains a static product-stage placeholder.
