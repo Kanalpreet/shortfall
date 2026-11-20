@@ -27,16 +27,6 @@ DECLARE
         'approvals', 'customer_patterns', 'customer_pattern_cases', 'ledger_entries',
         'jobs', 'audit_logs'
     ];
-    expected_policy_names text[] := ARRAY[
-        'organizations_member_read', 'organization_members_read', 'customers_member_read',
-        'invoices_member_read', 'invoice_items_member_read', 'bank_accounts_member_read',
-        'payments_member_read', 'payment_allocations_member_read', 'documents_member_read',
-        'cases_member_read', 'customer_claims_member_read', 'hypotheses_member_read',
-        'evidence_member_read', 'extracted_fields_member_read', 'messages_member_read',
-        'approvals_member_read', 'customer_patterns_member_read',
-        'customer_pattern_cases_member_read', 'ledger_entries_member_read',
-        'jobs_member_read', 'audit_logs_member_read'
-    ];
 BEGIN
     -- Supabase-managed roles and auth objects are required by the original schema.
     IF to_regrole('anon') IS NULL OR to_regrole('authenticated') IS NULL
@@ -112,34 +102,57 @@ BEGIN
 
     -- Do not silently preserve unknown policies that could broaden access. The
     -- script replaces only the named Shortfall policies below.
+    WITH expected_policies(table_name, policy_name) AS (
+        VALUES
+            ('organizations', 'organizations_member_read'),
+            ('organization_members', 'organization_members_read'),
+            ('customers', 'customers_member_read'), ('invoices', 'invoices_member_read'),
+            ('invoice_items', 'invoice_items_member_read'), ('bank_accounts', 'bank_accounts_member_read'),
+            ('payments', 'payments_member_read'), ('payment_allocations', 'payment_allocations_member_read'),
+            ('documents', 'documents_member_read'), ('cases', 'cases_member_read'),
+            ('customer_claims', 'customer_claims_member_read'), ('hypotheses', 'hypotheses_member_read'),
+            ('evidence', 'evidence_member_read'), ('extracted_fields', 'extracted_fields_member_read'),
+            ('messages', 'messages_member_read'), ('approvals', 'approvals_member_read'),
+            ('customer_patterns', 'customer_patterns_member_read'),
+            ('customer_pattern_cases', 'customer_pattern_cases_member_read'),
+            ('ledger_entries', 'ledger_entries_member_read'), ('jobs', 'jobs_member_read'),
+            ('audit_logs', 'audit_logs_member_read')
+    )
     SELECT string_agg(format('%I.%I', c.relname, p.polname), ', ' ORDER BY c.relname, p.polname)
       INTO unexpected_policies
       FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public'
        AND c.relname = ANY(expected_rls_tables)
-       AND NOT (p.polname = ANY(expected_policy_names));
+       AND NOT EXISTS (
+           SELECT 1 FROM expected_policies expected
+           WHERE expected.table_name = c.relname AND expected.policy_name = p.polname
+       );
     IF unexpected_policies IS NOT NULL THEN
         RAISE EXCEPTION 'Unexpected policies exist on Go 2 tables (%); review/remove intentionally before recovery', unexpected_policies;
     END IF;
 
     -- These 001/002 triggers are prerequisites rather than recreated by this
-    -- migration-003 recovery. Stop if they are absent or point at another function.
+    -- migration-003 recovery. Stop if name, function, timing, events, row-level
+    -- setting, or enabled state differs from the 001/002 definition.
     FOR requirement IN
         SELECT * FROM (VALUES
-            ('payment_allocations', 'payment_allocation_capacity', 'public.enforce_payment_allocation_capacity()'),
-            ('payments', 'payment_amount_allocation_guard', 'public.enforce_parent_allocation_capacity()'),
-            ('invoices', 'invoice_amount_allocation_guard', 'public.enforce_parent_allocation_capacity()'),
-            ('evidence', 'evidence_remittance_validity_guard', 'public.prevent_remittance_as_validity_proof()'),
-            ('documents', 'document_remittance_reclassification_guard', 'public.prevent_remittance_reclassification_as_proof()')
-        ) AS required(table_name, trigger_name, function_signature)
+            ('payment_allocations', 'payment_allocation_capacity', 'public.enforce_payment_allocation_capacity()', 23),
+            ('payments', 'payment_amount_allocation_guard', 'public.enforce_parent_allocation_capacity()', 19),
+            ('invoices', 'invoice_amount_allocation_guard', 'public.enforce_parent_allocation_capacity()', 19),
+            ('evidence', 'evidence_remittance_validity_guard', 'public.prevent_remittance_as_validity_proof()', 23),
+            ('documents', 'document_remittance_reclassification_guard', 'public.prevent_remittance_reclassification_as_proof()', 19)
+        ) AS required(table_name, trigger_name, function_signature, expected_tgtype)
     LOOP
         IF NOT EXISTS (
             SELECT 1 FROM pg_trigger t
             WHERE t.tgrelid = to_regclass(format('public.%I', requirement.table_name))
               AND t.tgname = requirement.trigger_name
               AND t.tgfoid = to_regprocedure(requirement.function_signature)
-              AND NOT t.tgisinternal AND t.tgenabled <> 'D'
+              AND t.tgtype = requirement.expected_tgtype
+              AND (t.tgtype & 2) = 2 -- BEFORE timing
+              AND (t.tgtype & 1) = 1 -- FOR EACH ROW
+              AND NOT t.tgisinternal AND t.tgenabled = 'O'
         ) THEN
             RAISE EXCEPTION 'Required 001/002 trigger %.% is missing, disabled or inconsistent',
                 requirement.table_name, requirement.trigger_name;

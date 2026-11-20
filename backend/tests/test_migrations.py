@@ -150,6 +150,45 @@ def test_recovery_script_is_transactional_guarded_and_idempotent() -> None:
     assert "REVOKE ALL PRIVILEGES ON TABLE" in recovery
 
 
+def test_recovery_rejects_approved_policy_name_on_wrong_table() -> None:
+    recovery = (MIGRATIONS / "003_recovery.sql").read_text(encoding="utf-8")
+    mapping = re.search(
+        r"WITH expected_policies\(table_name, policy_name\) AS \(\s*VALUES(.*?)\n\s*\)\s*SELECT string_agg",
+        recovery,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert mapping is not None
+    expected_pairs = set(re.findall(r"\('([a-z_]+)',\s*'([a-z_]+)'\)", mapping.group(1)))
+    assert len(expected_pairs) == 21
+    assert ("customers", "invoices_member_read") not in expected_pairs
+    assert "expected.table_name = c.relname AND expected.policy_name = p.polname" in recovery
+    assert "AND NOT EXISTS (" in recovery
+
+
+def test_recovery_rejects_incorrect_prerequisite_trigger_definition() -> None:
+    recovery = (MIGRATIONS / "003_recovery.sql").read_text(encoding="utf-8")
+    trigger_values = re.search(
+        r"FROM \(VALUES(.*?)\) AS required\(table_name, trigger_name, function_signature, expected_tgtype\)",
+        recovery,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert trigger_values is not None
+    requirements = re.findall(
+        r"\('([a-z_]+)',\s*'([a-z_]+)',\s*'([^']+)',\s*(\d+)\)",
+        trigger_values.group(1),
+    )
+    assert len(requirements) == 5
+    expected_types = {(table, name): int(tgtype) for table, name, _function, tgtype in requirements}
+    # payment_allocation_capacity must be BEFORE ROW INSERT OR UPDATE (23).
+    # A BEFORE ROW UPDATE-only definition (19) must fail exact metadata matching.
+    assert expected_types[("payment_allocations", "payment_allocation_capacity")] == 23
+    assert 19 != expected_types[("payment_allocations", "payment_allocation_capacity")]
+    assert "t.tgtype = requirement.expected_tgtype" in recovery
+    assert "(t.tgtype & 2) = 2" in recovery
+    assert "(t.tgtype & 1) = 1" in recovery
+    assert "t.tgenabled = 'O'" in recovery
+
+
 def test_database_configuration_is_optional(monkeypatch) -> None:
     for key in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"):
         monkeypatch.delenv(key, raising=False)
