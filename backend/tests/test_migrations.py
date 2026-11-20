@@ -189,6 +189,22 @@ def test_recovery_rejects_incorrect_prerequisite_trigger_definition() -> None:
     assert "t.tgenabled = 'O'" in recovery
 
 
+def test_recovery_updated_at_preflight_avoids_table_name_ambiguity() -> None:
+    recovery = (MIGRATIONS / "003_recovery.sql").read_text(encoding="utf-8")
+    updated_at_check = re.search(
+        r"IF NOT EXISTS \(\s*SELECT 1 FROM information_schema\.columns AS columns(.*?)\) THEN",
+        recovery,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert updated_at_check is not None
+    check = updated_at_check.group(1)
+    assert "columns.table_name = v_table_name" in check
+    assert "columns.table_schema = 'public'" in check
+    assert "columns.column_name = 'updated_at'" in check
+    assert "information_schema.columns.table_name = table_name" not in recovery
+    assert re.search(r"(?m)^\s*table_name\s+text;", recovery) is None
+
+
 def test_database_configuration_is_optional(monkeypatch) -> None:
     for key in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"):
         monkeypatch.delenv(key, raising=False)

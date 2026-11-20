@@ -11,7 +11,7 @@ SET LOCAL search_path = public, extensions;
 
 DO $$
 DECLARE
-    table_name text;
+    v_table_name text;
     missing_tables text[] := ARRAY[]::text[];
     existing_return_type oid;
     existing_language text;
@@ -37,9 +37,9 @@ BEGIN
         RAISE EXCEPTION 'Supabase auth.uid() is missing; apply this recovery only in Supabase';
     END IF;
 
-    FOREACH table_name IN ARRAY expected_rls_tables LOOP
-        IF to_regclass(format('public.%I', table_name)) IS NULL THEN
-            missing_tables := array_append(missing_tables, table_name);
+    FOREACH v_table_name IN ARRAY expected_rls_tables LOOP
+        IF to_regclass(format('public.%I', v_table_name)) IS NULL THEN
+            missing_tables := array_append(missing_tables, v_table_name);
         END IF;
     END LOOP;
     IF cardinality(missing_tables) > 0 THEN
@@ -160,18 +160,18 @@ BEGIN
     END LOOP;
 
     -- Every mutable table in the 003 updated_at loop must have the column.
-    FOREACH table_name IN ARRAY ARRAY[
+    FOREACH v_table_name IN ARRAY ARRAY[
         'organizations', 'organization_members', 'customers', 'invoices', 'invoice_items',
         'bank_accounts', 'payments', 'payment_allocations', 'documents', 'cases',
         'customer_claims', 'hypotheses', 'evidence', 'extracted_fields', 'messages',
         'approvals', 'customer_patterns', 'ledger_entries', 'jobs'
     ] LOOP
         IF NOT EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = 'public' AND information_schema.columns.table_name = table_name
-              AND column_name = 'updated_at'
+            SELECT 1 FROM information_schema.columns AS columns
+            WHERE columns.table_schema = 'public' AND columns.table_name = v_table_name
+              AND columns.column_name = 'updated_at'
         ) THEN
-            RAISE EXCEPTION 'Expected public.%.updated_at column is missing', table_name;
+            RAISE EXCEPTION 'Expected public.%.updated_at column is missing', v_table_name;
         END IF;
     END LOOP;
 END;
@@ -231,46 +231,46 @@ REVOKE ALL ON FUNCTION public.reject_audit_log_mutation() FROM PUBLIC, anon, aut
 -- trigger or a duplicate call to the same function aborts the transaction for review.
 DO $$
 DECLARE
-    table_name text;
+    v_table_name text;
     table_oid oid;
     existing_trigger record;
     matching_trigger_count integer;
     trigger_function oid := 'public.set_updated_at()'::regprocedure;
 BEGIN
-    FOREACH table_name IN ARRAY ARRAY[
+    FOREACH v_table_name IN ARRAY ARRAY[
         'organizations', 'organization_members', 'customers', 'invoices', 'invoice_items',
         'bank_accounts', 'payments', 'payment_allocations', 'documents', 'cases',
         'customer_claims', 'hypotheses', 'evidence', 'extracted_fields', 'messages',
         'approvals', 'customer_patterns', 'ledger_entries', 'jobs'
     ] LOOP
-        table_oid := to_regclass(format('public.%I', table_name));
+        table_oid := to_regclass(format('public.%I', v_table_name));
         SELECT tgfoid, tgtype, tgenabled INTO existing_trigger
         FROM pg_trigger
         WHERE tgrelid = table_oid AND tgname = 'set_updated_at' AND NOT tgisinternal;
 
         IF FOUND THEN
             IF existing_trigger.tgfoid <> trigger_function OR existing_trigger.tgtype <> 19 THEN
-                RAISE EXCEPTION 'public.%.set_updated_at exists with a conflicting definition', table_name;
+                RAISE EXCEPTION 'public.%.set_updated_at exists with a conflicting definition', v_table_name;
             END IF;
             SELECT count(*) INTO matching_trigger_count
             FROM pg_trigger
             WHERE tgrelid = table_oid AND tgfoid = trigger_function AND tgtype = 19 AND NOT tgisinternal;
             IF matching_trigger_count <> 1 THEN
-                RAISE EXCEPTION 'public.% has duplicate set_updated_at function triggers', table_name;
+                RAISE EXCEPTION 'public.% has duplicate set_updated_at function triggers', v_table_name;
             END IF;
             IF existing_trigger.tgenabled = 'D' THEN
-                EXECUTE format('ALTER TABLE public.%I ENABLE TRIGGER set_updated_at', table_name);
+                EXECUTE format('ALTER TABLE public.%I ENABLE TRIGGER set_updated_at', v_table_name);
             END IF;
         ELSE
             SELECT count(*) INTO matching_trigger_count
             FROM pg_trigger
             WHERE tgrelid = table_oid AND tgfoid = trigger_function AND tgtype = 19 AND NOT tgisinternal;
             IF matching_trigger_count <> 0 THEN
-                RAISE EXCEPTION 'public.% already invokes set_updated_at under another trigger name', table_name;
+                RAISE EXCEPTION 'public.% already invokes set_updated_at under another trigger name', v_table_name;
             END IF;
             EXECUTE format(
                 'CREATE TRIGGER set_updated_at BEFORE UPDATE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.set_updated_at()',
-                table_name
+                v_table_name
             );
         END IF;
     END LOOP;
@@ -298,17 +298,17 @@ $$;
 -- not business data; replace only these exact names inside this atomic transaction.
 DO $$
 DECLARE
-    table_name text;
+    v_table_name text;
     policy_spec record;
 BEGIN
-    FOREACH table_name IN ARRAY ARRAY[
+    FOREACH v_table_name IN ARRAY ARRAY[
         'organizations', 'organization_members', 'customers', 'invoices', 'invoice_items',
         'bank_accounts', 'payments', 'payment_allocations', 'documents', 'cases',
         'customer_claims', 'hypotheses', 'evidence', 'extracted_fields', 'messages',
         'approvals', 'customer_patterns', 'customer_pattern_cases', 'ledger_entries',
         'jobs', 'audit_logs'
     ] LOOP
-        EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
+        EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', v_table_name);
     END LOOP;
 
     FOR policy_spec IN
